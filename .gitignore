@@ -1,0 +1,24 @@
+# Rust build output
+/target/
+
+# Personal data — a user's exported locker (account id, display name, items).
+# Never commit real locker exports to a public repo.
+cosmetics.json
+cosmetics-*.json
+*.locker.json
+locker.html
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# OS / editor junk
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*~
+.idea/
+.vscode/
