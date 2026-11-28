@@ -64,7 +64,7 @@ pub struct Locker {
 pub fn load_locker(path: &str) -> Result<Locker, String> {
     let s = std::fs::read_to_string(path).map_err(|e| {
         format!(
-            "Could not open {path}: {e}\nRun this app in the folder that holds cosmetics.json, or pass its path as an argument."
+            "Could not open {path}: {e}\nChoose your locker file, or run this app in the folder that holds cosmetics.json."
         )
     })?;
     serde_json::from_str::<Locker>(&s).map_err(|e| format!("Could not parse {path}: {e}"))
@@ -487,10 +487,26 @@ pub fn filtered(l: &Locker, f: &Filters, sort: Sort, desc: bool, favs: &HashSet<
 // ---------------------------------------------------------------------------
 
 pub const SETTINGS_FILE: &str = "fnld-settings.json";
+/// The locker file used unless another one is chosen.
+pub const DEFAULT_LOCKER: &str = "cosmetics.json";
+
+/// Where the locker JSON is read from.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub enum LockerSource {
+    /// `cosmetics.json` in the folder the app runs from.
+    #[default]
+    Default,
+    /// A file picked in the file explorer (`Settings::locker_custom`).
+    Custom,
+}
 
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 #[serde(default)]
 pub struct Settings {
+    pub locker_source: LockerSource,
+    /// Last file picked with "Browse…"; kept when switching back to Default
+    /// so switching to Custom again doesn't need a new pick.
+    pub locker_custom: Option<String>,
     pub accent: [u8; 3],
     /// Tile size multiplier for the locker grid (1.0 = 96 × 120 px).
     pub tile_scale: f32,
@@ -510,6 +526,8 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            locker_source: LockerSource::Default,
+            locker_custom: None,
             accent: crate::theme::ACCENTS[0].1,
             tile_scale: 1.0,
             show_names: true,
@@ -538,6 +556,20 @@ impl Settings {
             let _ = std::fs::write(SETTINGS_FILE, s);
         }
     }
+
+    /// The locker file to read: a path given on the command line wins, then
+    /// the picked file (when "Custom" is selected), else `cosmetics.json`.
+    pub fn locker_path(&self) -> String {
+        locker_path_arg().unwrap_or_else(|| match (self.locker_source, &self.locker_custom) {
+            (LockerSource::Custom, Some(p)) => p.clone(),
+            _ => DEFAULT_LOCKER.to_string(),
+        })
+    }
+}
+
+/// Locker path given on the command line (first argument that isn't a flag).
+pub fn locker_path_arg() -> Option<String> {
+    std::env::args().skip(1).find(|a| !a.starts_with("--"))
 }
 
 #[cfg(test)]

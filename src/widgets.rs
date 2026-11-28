@@ -189,6 +189,27 @@ pub fn text_width(ui: &Ui, text: &str, font: FontId) -> f32 {
     ui.fonts(|f| f.layout_no_wrap(text.to_owned(), font, Color32::WHITE).size().x)
 }
 
+/// `text` shortened from the left ("…\Downloads\cosmetics.json") to fit
+/// `max_w`, so the end of a long path stays readable.
+pub fn trim_left(ui: &Ui, text: &str, font: FontId, max_w: f32) -> String {
+    if text_width(ui, text, font.clone()) <= max_w {
+        return text.to_owned();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let with_dots = |from: usize| -> String { std::iter::once('…').chain(chars[from..].iter().copied()).collect() };
+    // Smallest number of leading characters to drop so the rest fits.
+    let (mut lo, mut hi) = (1, chars.len());
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if text_width(ui, &with_dots(mid), font.clone()) <= max_w {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    with_dots(lo)
+}
+
 pub fn label(ui: &mut Ui, text: impl Into<String>, font: FontId, color: Color32) -> Response {
     ui.add(egui::Label::new(egui::RichText::new(text).font(font).color(color)).selectable(false))
 }

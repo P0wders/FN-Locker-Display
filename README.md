@@ -45,8 +45,11 @@ Each item looks like:
 cargo run --release
 ```
 
-Run it from the folder that holds `cosmetics.json` (or pass a path:
-`cargo run --release -- path/to/cosmetics.json`).
+By default it reads `cosmetics.json` from the folder it runs in. To use a file
+somewhere else, go to **Settings › Locker file**, choose **Custom file** and
+**Browse…** to it (the choice is remembered), or pass a path on the command line:
+`cargo run --release -- path/to/cosmetics.json`. If no locker is found at start,
+the app offers **Choose file…** right away.
 
 The look follows [Fortnite Porting](https://github.com/h4lfheart/FortnitePorting): a
 grouped sidebar on the left, a category list, a toolbar, a grid of rarity tiles and
@@ -67,8 +70,8 @@ a details panel.
 - **Favorites**: right-click any tile (or use the heart in the details panel or
   list) to add it.
 - **Locker Images**: opens the export window (see below).
-- **Settings**: accent colour, tile size, names under tiles, reload the JSON,
-  clear favorites or the icon cache.
+- **Settings**: accent colour, tile size, names under tiles, which locker file to
+  read (Default or a Custom file), reload it, clear favorites or the icon cache.
 
 **Toolbar**: random cosmetic, sort direction, sort (Rarity, Name, Date Added,
 Season, Type), **Filters** (any mix of rarities/series/brands, a season, favorites

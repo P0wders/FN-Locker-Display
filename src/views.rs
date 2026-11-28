@@ -58,11 +58,92 @@ pub struct State {
     banner: Banner,
     pub reload: bool,
     focus_search: bool,
+    /// Set while the "choose locker file" dialog is open; filled with the
+    /// result (None = cancelled) when it closes.
+    locker_pick: Option<LockerPick>,
+    cache_size: CacheSize,
 }
 
+/// Size of the cache/ folder, measured (or cleared) on a background thread.
+#[derive(Default)]
+struct CacheSize {
+    bytes: Arc<Mutex<Option<u64>>>,
+    busy: Arc<std::sync::atomic::AtomicBool>,
+    /// When it was last measured (app time).
+    at: Option<f64>,
+}
+
+const CACHE_DIR: &str = "cache";
+
+impl CacheSize {
+    /// Measure in the background; with `clear`, delete the folder first.
+    fn start(&mut self, ctx: &egui::Context, clear: bool) {
+        use std::sync::atomic::Ordering;
+        if self.busy.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.at = Some(ctx.input(|i| i.time));
+        let (bytes, busy, ctx) = (self.bytes.clone(), self.busy.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            if clear {
+                let _ = std::fs::remove_dir_all(CACHE_DIR);
+            }
+            *bytes.lock().unwrap() = Some(dir_size(std::path::Path::new(CACHE_DIR)));
+            busy.store(false, Ordering::Release);
+            ctx.request_repaint();
+        });
+    }
+
+    /// Current size, re-measured every few seconds while it's on screen.
+    fn get(&mut self, ctx: &egui::Context) -> Option<u64> {
+        let now = ctx.input(|i| i.time);
+        if self.at.map_or(true, |t| now - t > 5.0) {
+            self.start(ctx, false);
+        }
+        ctx.request_repaint_after(std::time::Duration::from_secs(5));
+        *self.bytes.lock().unwrap()
+    }
+
+    fn busy(&self) -> bool {
+        self.busy.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+fn dir_size(dir: &std::path::Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    entries
+        .flatten()
+        .map(|e| match e.file_type() {
+            Ok(t) if t.is_dir() => dir_size(&e.path()),
+            Ok(_) => e.metadata().map_or(0, |m| m.len()),
+            Err(_) => 0,
+        })
+        .sum()
+}
+
+/// "0 B", "512 KB", "84.3 MB", "1.2 GB".
+fn human_bytes(b: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if b < 1024 {
+        return format!("{b} B");
+    }
+    let mut v = b as f64 / 1024.0;
+    let mut u = 0;
+    while v >= 1024.0 && u < UNITS.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    if v >= 100.0 || u == 0 {
+        format!("{v:.0} {}", UNITS[u])
+    } else {
+        format!("{v:.1} {}", UNITS[u])
+    }
+}
+
+type LockerPick = Arc<Mutex<Option<Option<PathBuf>>>>;
+
 impl State {
-    pub fn new(view: View, f: Filters, selected: Option<usize>, export: ExportUi) -> Self {
-        let settings = Settings::load();
+    pub fn new(view: View, f: Filters, selected: Option<usize>, export: ExportUi, settings: Settings) -> Self {
         set_accent(settings.accent);
         Self {
             view,
@@ -82,6 +163,57 @@ impl State {
             banner: Banner::default(),
             reload: false,
             focus_search: false,
+            locker_pick: None,
+            cache_size: CacheSize::default(),
+        }
+    }
+
+    /// Open the file explorer to pick the locker JSON. Runs on its own thread
+    /// so the app keeps drawing while the dialog is open.
+    pub fn pick_locker_file(&mut self, ctx: &egui::Context) {
+        if self.locker_pick.is_some() {
+            return;
+        }
+        // Start where the current file is (or the app's folder).
+        let current = std::path::absolute(self.settings.locker_path()).ok();
+        let dir = current
+            .as_deref()
+            .and_then(|p| p.parent())
+            .filter(|d| d.is_dir())
+            .map(PathBuf::from)
+            .or_else(|| std::env::current_dir().ok());
+        let slot: LockerPick = Arc::default();
+        let (out, ctx) = (slot.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let mut dialog = rfd::FileDialog::new()
+                .set_title("Choose your locker file")
+                .add_filter("Locker JSON", &["json"])
+                .add_filter("All files", &["*"]);
+            if let Some(d) = dir {
+                dialog = dialog.set_directory(d);
+            }
+            *out.lock().unwrap() = Some(dialog.pick_file());
+            ctx.request_repaint();
+        });
+        self.locker_pick = Some(slot);
+    }
+
+    pub fn picking_locker(&self) -> bool {
+        self.locker_pick.is_some()
+    }
+
+    /// Apply the file picked in the dialog (if it closed this frame).
+    pub fn poll_locker_pick(&mut self) {
+        let done = match &self.locker_pick {
+            Some(slot) => slot.lock().unwrap().take(),
+            None => return,
+        };
+        let Some(picked) = done else { return };
+        self.locker_pick = None;
+        if let Some(path) = picked {
+            self.settings.locker_custom = Some(path.to_string_lossy().into_owned());
+            self.settings.locker_source = LockerSource::Custom;
+            self.reload = true;
         }
     }
 
@@ -1350,15 +1482,7 @@ impl State {
                 card().inner_margin(Margin::same(18.0)).show(ui, |ui| {
                     ui.set_width(w - 36.0);
                     label(ui, "Data", semibold(15.0), TEXT);
-                    ui.horizontal(|ui| {
-                        label(ui, "Locker file", regular(14.0), TEXT);
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if Btn::text(I_REFRESH, "Reload").height(30.0).show(ui).clicked() {
-                                self.reload = true;
-                            }
-                            label(ui, crate::locker_path(), egui::FontId::monospace(12.0), TEXT2);
-                        });
-                    });
+                    self.locker_file_rows(ui);
                     ui.horizontal(|ui| {
                         label(ui, "Favorites", regular(14.0), TEXT);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1372,10 +1496,21 @@ impl State {
                     ui.horizontal(|ui| {
                         label(ui, "Icon cache", regular(14.0), TEXT);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if Btn::new(None, Some("Clear")).height(30.0).show(ui).on_hover_text("Delete cache/ (icons download again when needed)").clicked() {
-                                let _ = std::fs::remove_dir_all("cache");
+                            let size = self.cache_size.get(ui.ctx());
+                            let busy = self.cache_size.busy();
+                            let clear = Btn::new(None, Some("Clear"))
+                                .height(30.0)
+                                .enabled(size.is_some_and(|b| b > 0) && !busy)
+                                .show(ui)
+                                .on_hover_text("Delete cache/ (icons download again when needed)");
+                            if clear.clicked() {
+                                self.cache_size.start(ui.ctx(), true);
                             }
-                            label(ui, "cache/ next to cosmetics.json", regular(13.0), TEXT2);
+                            let text = match size {
+                                Some(b) => human_bytes(b),
+                                None => "Measuring…".to_string(),
+                            };
+                            label(ui, text, regular(13.0), TEXT2).on_hover_text("Downloaded icons, kept in cache/ in the app folder");
                         });
                     });
                     label(ui, format!("Settings are saved to {SETTINGS_FILE}."), regular(12.5), TEXT3);
@@ -1395,6 +1530,80 @@ impl State {
         });
     }
 
+    /// Settings › Data › Locker file: Default (cosmetics.json) or a custom
+    /// file picked in the file explorer.
+    fn locker_file_rows(&mut self, ui: &mut Ui) {
+        let from_cli = locker_path_arg().is_some();
+        let picking = self.picking_locker();
+        let source = self.settings.locker_source;
+        ui.horizontal(|ui| {
+            label(ui, "Locker file", regular(14.0), TEXT);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let custom = Btn::new(None, Some("Custom file"))
+                    .on(source == LockerSource::Custom)
+                    .height(30.0)
+                    .enabled(!from_cli && !picking)
+                    .show(ui)
+                    .on_hover_text("Read a locker JSON you pick in the file explorer");
+                if custom.clicked() && source != LockerSource::Custom {
+                    if self.settings.locker_custom.is_some() {
+                        self.settings.locker_source = LockerSource::Custom;
+                        self.reload = true;
+                    } else {
+                        self.pick_locker_file(ui.ctx());
+                    }
+                }
+                let default = Btn::new(None, Some("Default"))
+                    .on(source == LockerSource::Default)
+                    .height(30.0)
+                    .enabled(!from_cli)
+                    .show(ui)
+                    .on_hover_text(format!("Read {DEFAULT_LOCKER} from the app folder"));
+                if default.clicked() && source != LockerSource::Default {
+                    self.settings.locker_source = LockerSource::Default;
+                    self.reload = true;
+                }
+            });
+        });
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let path = self.settings.locker_path();
+            let missing = !std::path::Path::new(&path).is_file();
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if Btn::text(I_REFRESH, "Reload").height(30.0).show(ui).on_hover_text("Read the locker file again").clicked() {
+                    self.reload = true;
+                }
+                let browse = Btn::text(I_FOLDER, if picking { "Choosing…" } else { "Browse…" })
+                    .height(30.0)
+                    .enabled(!from_cli && !picking)
+                    .show(ui)
+                    .on_hover_text("Pick a locker JSON in the file explorer");
+                if browse.clicked() {
+                    self.pick_locker_file(ui.ctx());
+                }
+                // The path, shortened from the left so the file name stays visible.
+                let note = if from_cli {
+                    " · set on the command line"
+                } else if missing {
+                    " · not found"
+                } else {
+                    ""
+                };
+                let max_w = ui.available_width() - text_width(ui, note, regular(12.5)) - 8.0;
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    let shown = trim_left(ui, &path, egui::FontId::monospace(12.0), max_w);
+                    let r = label(ui, shown, egui::FontId::monospace(12.0), if missing { DANGER_TEXT } else { TEXT2 });
+                    r.on_hover_text(&path);
+                    if !note.is_empty() {
+                        label(ui, note, regular(12.5), if missing && !from_cli { DANGER_TEXT } else { TEXT3 });
+                    }
+                });
+            });
+        });
+    }
+
     /// Global shortcuts: Esc closes the details panel, Ctrl+F focuses search.
     pub fn shortcuts(&mut self, ctx: &egui::Context) {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -1406,5 +1615,17 @@ impl State {
             }
             self.focus_search = true;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn human_bytes() {
+        assert_eq!(super::human_bytes(0), "0 B");
+        assert_eq!(super::human_bytes(1023), "1023 B");
+        assert_eq!(super::human_bytes(1536), "2 KB");
+        assert_eq!(super::human_bytes(88_400_000), "84.3 MB");
+        assert_eq!(super::human_bytes(1_288_490_189), "1.2 GB");
     }
 }

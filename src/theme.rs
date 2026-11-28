@@ -26,6 +26,8 @@ pub const TEXT2: Color32 = Color32::from_rgb(174, 175, 179);
 pub const TEXT3: Color32 = Color32::from_rgb(108, 109, 114);
 pub const DANGER: Color32 = Color32::from_rgb(196, 43, 43);
 pub const OK: Color32 = Color32::from_rgb(120, 210, 130);
+/// Error text (readable on the dark cards, unlike `DANGER`).
+pub const DANGER_TEXT: Color32 = Color32::from_rgb(240, 110, 110);
 pub const FAV: Color32 = Color32::from_rgb(255, 92, 138);
 
 /// Accent presets (Fortnite Porting ships similar ones).

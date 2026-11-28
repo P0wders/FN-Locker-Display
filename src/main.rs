@@ -23,14 +23,6 @@ use widgets::*;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-/// Path of the locker JSON (first non-flag argument, else cosmetics.json).
-pub fn locker_path() -> String {
-    std::env::args()
-        .skip(1)
-        .find(|a| !a.starts_with("--"))
-        .unwrap_or_else(|| "cosmetics.json".to_string())
-}
-
 /// Optional self-screenshot (FNLD_SHOT=path.png) used to produce previews.
 pub struct Shot {
     path: String,
@@ -91,7 +83,9 @@ impl App {
         install_fonts(&cc.egui_ctx);
         window_style::round_corners(cc);
 
-        let (data, error) = match load_locker(&locker_path()) {
+        // Settings first: they say which locker file to read.
+        let settings = data::Settings::load();
+        let (data, error) = match load_locker(&settings.locker_path()) {
             Ok(l) => {
                 let ix = Index::build(&l);
                 (Some((l, ix)), None)
@@ -118,14 +112,14 @@ impl App {
             std::env::var("FNLD_EXPORT_OPEN").is_ok() || std::env::var("FNLD_EXPORT_PREVIEW").is_ok(),
             Shot::from_env("FNLD_SHOT_EXPORT", "FNLD_SHOT_EXPORT_DELAY"),
         );
-        let st = State::new(view, f, selected, export);
+        let st = State::new(view, f, selected, export, settings);
         install_visuals(&cc.egui_ctx);
 
         Self { data, error, st, shot: Shot::from_env("FNLD_SHOT", "FNLD_SHOT_DELAY") }
     }
 
     fn reload(&mut self) {
-        match load_locker(&locker_path()) {
+        match load_locker(&self.st.settings.locker_path()) {
             Ok(l) => {
                 let ix = Index::build(&l);
                 self.data = Some((l, ix));
@@ -140,6 +134,7 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         run_shot(ctx, &mut self.shot, true);
+        self.st.poll_locker_pick();
         if std::mem::take(&mut self.st.reload) {
             self.reload();
         }
@@ -159,11 +154,32 @@ impl eframe::App for App {
                     ui.add_space(8.0);
                     label(ui, err, regular(13.5), TEXT2);
                     ui.add_space(14.0);
-                    if Btn::text(I_REFRESH, "Try again").show(ui).clicked() {
-                        self.st.reload = true;
-                    }
+                    let picking = self.st.picking_locker();
+                    let st = &mut self.st;
+                    let custom = st.settings.locker_source == data::LockerSource::Custom && data::locker_path_arg().is_none();
+                    let n = if custom { 3.0 } else { 2.0 };
+                    ui.allocate_ui_with_layout(egui::vec2(n * 150.0, 36.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if Btn::text(I_FOLDER, if picking { "Choosing…" } else { "Choose file…" })
+                            .accent()
+                            .enabled(!picking)
+                            .show(ui)
+                            .on_hover_text("Pick your locker JSON in the file explorer")
+                            .clicked()
+                        {
+                            st.pick_locker_file(ctx);
+                        }
+                        if custom && Btn::new(None, Some("Use cosmetics.json")).show(ui).clicked() {
+                            st.settings.locker_source = data::LockerSource::Default;
+                            st.reload = true;
+                        }
+                        if Btn::text(I_REFRESH, "Try again").show(ui).clicked() {
+                            st.reload = true;
+                        }
+                    });
                 });
             });
+            self.st.persist(ctx);
             if close {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
