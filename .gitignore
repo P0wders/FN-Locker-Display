@@ -8,9 +8,11 @@ cosmetics-*.json
 *.locker.json
 locker.html
 
-# Generated locker images and the downloaded icon cache
+# Generated locker images, the downloaded icon cache and app settings
+# (settings hold your favorites)
 exports/
 cache/
+fnld-settings.json
 
 # Python
 __pycache__/

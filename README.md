@@ -48,17 +48,31 @@ cargo run --release
 Run it from the folder that holds `cosmetics.json` (or pass a path:
 `cargo run --release -- path/to/cosmetics.json`).
 
-**Views** (the icon rail on the left):
+The look follows [Fortnite Porting](https://github.com/h4lfheart/FortnitePorting): a
+grouped sidebar on the left, a category list, a toolbar, a grid of rarity tiles and
+a details panel.
 
-- **Overview**: how many cosmetics you have of each type, and your most recently
-  added items. Click a type to jump to it.
-- **Locker**: category tabs across the top, then a grid of rarity-colored tiles.
-  Click a tile to open the details panel (large image, rarity, type, season, date
-  added, ID, **Copy ID** and **Open image**). Close it with ✕ or Esc.
-- **List**: the same cosmetics as a compact table; click a column header to sort.
+**Sidebar**
 
-**Filters and sorting**: category tabs, rarity, season and search (name or ID) all
-combine. Sort by type, name, rarity, newest or oldest.
+- **Home**: a banner with your newest items, stats (total, series items, added
+  this year, biggest season), **Recently Added** and every category with its count.
+- **Locker**: categories on the left, then the tile grid. Click a tile to open the
+  details panel (large image, series, type, season, date added, ID, **Same season**
+  items, **Save Icon**, **Copy ID**, **Open image**). Click the tile again or press
+  Esc to close it. Double-click a tile to open its full image.
+- **List**: the same cosmetics as a table; click a column header to sort, click it
+  again to flip the direction.
+- **Seasons**: your locker grouped by chapter and season. Click a season to see it
+  in the locker.
+- **Favorites**: right-click any tile (or use the heart in the details panel or
+  list) to add it.
+- **Locker Images**: opens the export window (see below).
+- **Settings**: accent colour, tile size, names under tiles, reload the JSON,
+  clear favorites or the icon cache.
+
+**Toolbar**: random cosmetic, sort direction, sort (Rarity, Name, Date Added,
+Season, Type), **Filters** (any mix of rarities/series/brands, a season, favorites
+only), search by name or ID (**Ctrl+F**), and a regex toggle for the search.
 
 **Rarity order**, used for sorting, filters and exports:
 
@@ -67,37 +81,47 @@ combine. Sort by type, name, rarity, newest or oldest.
 2. Rarities: Mythic, Legendary, Epic, Rare, Uncommon, Common
 3. Brand collabs: Adidas through Tesla
 
-**Window**: the app is borderless. Drag the top bar to move it, double-click it to
+**Window**: the app is borderless, with rounded corners on Windows 11. Drag the top bar to move it, double-click it to
 maximize, and use the resize grip in the bottom-right corner.
 
 **Performance**: only the tiles on screen load their images, so thousands of items
 stay smooth. Icons you've scrolled away from are released from memory after 30
 seconds and reload when you come back.
 
+**Settings file**: your settings and favorites are saved to `fnld-settings.json`
+next to `cosmetics.json` (it's in `.gitignore`).
+
 ## 3. Export locker images
 
-Click **Export images** in the toolbar. It exports whatever the main window is
-showing: the current tab plus any rarity, season or search filter.
+Click **Locker Images** in the sidebar (or **Export Images** under the categories).
+It exports whatever the main window is showing: the current category plus any
+filter or search.
 
 The export opens in its own window, which you can drag anywhere, even onto another
 monitor:
 
-- **Per image**: how many cosmetics go in one image (default 100). Larger sets are
-  split into several images.
+- **Per image**: how many cosmetics go in one image (slider, or 25 / 50 / 100 / 200
+  / All). Larger sets are split into several images.
 - **Order by rarity**: in-game locker order (on by default).
-- **Footer**: the date and locker name at the bottom of each image.
-- **Preview** every image before saving. Scroll to zoom, drag to pan, double-click
-  to fit; **Fit**, **1:1** and zoom buttons are in the top-right corner.
-- **Save N images**, or hover it and choose **Save current** to save only the image
-  you're looking at.
+- **Show names**, **Footer** (date + app name) and **Transparent background**.
+- **Icon style**, after FModel's icon styles: **Default** (rarity glow with a name
+  band), **Flat** (two-tone), **Cataba** (dark band with a rarity line) or **No
+  Background**. Each option previews with one of your own items.
+- **Preview** every image before saving: scroll to zoom, drag to pan, double-click
+  to fit, or use **Fit**, **1:1** and the zoom buttons. Pick a page from the strip
+  at the bottom (or use ← →).
+- **Save N Images**, or use the arrow next to it to save only the current image or
+  open the exports folder.
 
-Images are saved to `exports/<category>-<date>/`. Icons are cached in `cache/icons/`,
-so later exports are much faster.
+Images are saved to `exports/<category>-<date>/`. Icons are cached in `cache/`, so
+later exports are much faster. **Save Icon** in the details panel saves an item's
+full-size icon to `exports/icons/`.
 
 **From the command line**, without opening the app:
 
 ```bash
-fn_locker_display --export <type|all> [--per N] [--json path/to/cosmetics.json] [--no-footer]
+fn_locker_display --export <type|all> [--per N] [--json path/to/cosmetics.json]
+                  [--style default|flat|cataba|none] [--no-names] [--no-footer] [--transparent]
 ```
 
 `<type>` is a key such as `outfit`, `backpack`, `pickaxe`, `glider`, `emote`,
@@ -105,7 +129,7 @@ fn_locker_display --export <type|all> [--per N] [--json path/to/cosmetics.json] 
 For example:
 
 ```bash
-cargo run --release -- --export pickaxe --per 50
+cargo run --release -- --export pickaxe --per 50 --style flat
 ```
 
 ---
@@ -135,6 +159,12 @@ cargo run --release -- --export pickaxe --per 50
   [fortnite-api.com](https://fortnite-api.com), an unofficial community API.
 - Icons are from [Lucide](https://lucide.dev) (ISC license, see
   [assets/LUCIDE-LICENSE.txt](assets/LUCIDE-LICENSE.txt)).
+- Fonts: [Inter](https://github.com/rsms/inter) and [Anton](https://github.com/googlefonts/AntonFont),
+  both under the SIL Open Font License (see [assets/INTER-LICENSE.txt](assets/INTER-LICENSE.txt)
+  and [assets/ANTON-LICENSE.txt](assets/ANTON-LICENSE.txt)). The bundled Inter files have
+  their private-use glyphs removed so they don't hide the Lucide icons.
+- The layout is inspired by [Fortnite Porting](https://github.com/h4lfheart/FortnitePorting)
+  and the export icon styles by [FModel](https://github.com/4sval/FModel).
 
 ## License
 
