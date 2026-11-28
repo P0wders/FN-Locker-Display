@@ -8,6 +8,10 @@ cosmetics-*.json
 *.locker.json
 locker.html
 
+# Generated locker images and the downloaded icon cache
+exports/
+cache/
+
 # Python
 __pycache__/
 *.py[cod]
