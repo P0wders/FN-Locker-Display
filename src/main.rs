@@ -15,6 +15,7 @@ struct Images {
     #[serde(rename = "smallIcon")]
     small_icon: Option<String>,
     #[serde(default)]
+    #[allow(dead_code)] // kept for schema completeness; gallery uses smallIcon/icon
     featured: Option<String>,
 }
 
@@ -316,7 +317,7 @@ impl eframe::App for App {
             // sort + rarity filters
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Sort").color(MUTED));
-                egui::ComboBox::from_id_source("sort")
+                egui::ComboBox::from_id_salt("sort")
                     .selected_text(self.sort.label())
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut self.sort, Sort::Type, "Type");
@@ -327,7 +328,7 @@ impl eframe::App for App {
                     });
                 ui.separator();
                 ui.label(RichText::new("Season").color(MUTED));
-                egui::ComboBox::from_id_source("season")
+                egui::ComboBox::from_id_salt("season")
                     .selected_text(self.season_filter.as_deref().unwrap_or("All"))
                     .show_ui(ui, |ui| {
                         if ui
