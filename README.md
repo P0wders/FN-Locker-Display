@@ -77,4 +77,8 @@ Features:
 - Cosmetic names, rarities, images, and release dates come from
   [fortnite-api.com](https://fortnite-api.com) — an unofficial community API. Thanks to them.
 
+## License
+
+MIT — see [LICENSE](LICENSE).
+
 Not affiliated with Epic Games. "Fortnite" is a trademark of Epic Games, Inc.
