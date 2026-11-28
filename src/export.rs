@@ -61,11 +61,22 @@ pub struct ExportItem {
     pub url: Option<String>,
 }
 
-pub enum JobStatus {
-    Downloading,
-    Composing { page: usize, pages: usize },
-    Ready(Vec<RenderedPage>),
-    Failed(String),
+/// An export in progress, shared between the render threads and the UI.
+#[derive(Default)]
+pub struct JobState {
+    /// One slot per image, filled as each one finishes (in any order), so
+    /// the preview can show image 1 while the rest are still being drawn.
+    pub pages: Vec<Option<RenderedPage>>,
+    pub failed: Option<String>,
+}
+
+impl JobState {
+    pub fn done(&self) -> usize {
+        self.pages.iter().filter(|p| p.is_some()).count()
+    }
+    pub fn complete(&self) -> bool {
+        !self.pages.is_empty() && self.pages.iter().all(Option::is_some)
+    }
 }
 
 /// A finished export image, kept compressed (about 1 MB instead of about
@@ -88,21 +99,25 @@ pub struct ExportParams {
 pub struct ExportJob {
     params: ExportParams,
     cancel: Arc<AtomicBool>,
+    /// Icons fetched so far.
     progress: Arc<AtomicUsize>,
     total: usize,
-    status: Arc<Mutex<JobStatus>>,
+    status: Arc<Mutex<JobState>>,
     title: String,
-    textures: Vec<egui::TextureHandle>,
+    /// One per image; `None` until that image is drawn.
+    textures: Vec<Option<egui::TextureHandle>>,
     sizes: Vec<[u32; 2]>,
     page: usize,
-    /// The previous preview, shown dimmed while this one is being drawn.
-    prev: Option<(Vec<egui::TextureHandle>, Vec<[u32; 2]>, usize)>,
+    /// The previous preview: an image not redrawn yet is shown dimmed from it.
+    prev: Option<PrevPreview>,
     saved: Option<Result<(PathBuf, usize), String>>,
     /// Preview zoom (1 = fit), pan offset, and the shown zoom in % of real pixels.
     zoom: f32,
     pan: Vec2,
     zoom_pct: f32,
 }
+
+type PrevPreview = (Vec<Option<egui::TextureHandle>>, Vec<[u32; 2]>, usize);
 
 pub fn list_sig(list: &[usize]) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -156,12 +171,28 @@ pub fn slug(s: &str) -> String {
     out.trim_matches('-').to_string()
 }
 
+/// Parallel icon downloads during an export.
+const FETCH_WORKERS: usize = 16;
+
+/// One HTTP client for every download, so connections are kept open and
+/// reused. (`ureq::get` builds a new client per call: every icon then paid a
+/// fresh TCP + TLS handshake, ~100 ms, against ~20 ms for the icon itself.)
+fn http() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .max_idle_connections_per_host(FETCH_WORKERS * 2)
+            .timeout(std::time::Duration::from_secs(20))
+            .build()
+    })
+}
+
 /// Bytes of a URL, cached on disk under `cache`.
 fn fetch_cached(url: &str, cache: &Path) -> Option<Vec<u8>> {
     if let Ok(b) = std::fs::read(cache) {
         return Some(b);
     }
-    let resp = ureq::get(url).timeout(std::time::Duration::from_secs(20)).call().ok()?;
+    let resp = http().get(url).call().ok()?;
     let mut b = Vec::new();
     std::io::Read::read_to_end(&mut resp.into_reader(), &mut b).ok()?;
     if let Some(dir) = cache.parent() {
@@ -457,39 +488,6 @@ fn compose_page(
     img
 }
 
-/// Load the icons for items[a..b] with 8 workers (disk cache, else download).
-fn fetch_range(
-    items: &Arc<Vec<ExportItem>>,
-    a: usize,
-    b: usize,
-    progress: &Arc<AtomicUsize>,
-    cancel: &Arc<AtomicBool>,
-) -> Vec<Option<image::RgbaImage>> {
-    let len = b - a;
-    let icons: Arc<Mutex<Vec<Option<image::RgbaImage>>>> = Arc::new(Mutex::new(vec![None; len]));
-    let next = Arc::new(AtomicUsize::new(0));
-    let workers: Vec<_> = (0..8.min(len.max(1)))
-        .map(|_| {
-            let (items, icons, next, progress, cancel) =
-                (items.clone(), icons.clone(), next.clone(), progress.clone(), cancel.clone());
-            std::thread::spawn(move || loop {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                if i >= len || cancel.load(Ordering::Relaxed) {
-                    break;
-                }
-                let img = fetch_icon(&items[a + i]);
-                icons.lock().unwrap()[i] = img;
-                progress.fetch_add(1, Ordering::Relaxed);
-            })
-        })
-        .collect();
-    for w in workers {
-        let _ = w.join();
-    }
-    let out = std::mem::take(&mut *icons.lock().unwrap());
-    out
-}
-
 /// (year, month, day, hour, minute, second) in UTC.
 pub fn utc_now() -> (i64, u32, u32, u32, u32, u32) {
     let secs = std::time::SystemTime::now()
@@ -509,9 +507,26 @@ pub fn utc_now() -> (i64, u32, u32, u32, u32, u32) {
     (y, m as u32, d as u32, (sod / 3600) as u32, ((sod % 3600) / 60) as u32, (sod % 60) as u32)
 }
 
-/// Build the export images one at a time: load that image's icons, draw it,
-/// compress it to PNG, then free the icons and pixels before the next one.
-/// Peak memory is about one image's worth instead of the whole export.
+/// Icons of one export, fetched ahead of the images being drawn.
+struct IconSlots {
+    /// `None` until fetched; then `Some(icon)` (`icon` is `None` if it failed).
+    icons: Vec<Option<Option<image::RgbaImage>>>,
+    finished: Vec<bool>,
+    /// Lowest image not finished yet. Fetching stays a few images ahead of
+    /// it, so memory holds a few images' worth of icons, not the whole export.
+    floor: usize,
+}
+
+/// Build the export images.
+///
+/// A pipeline instead of one image at a time:
+/// - `FETCH_WORKERS` threads download (one shared HTTP client, so
+///   connections are reused) and decode the icons, in image order, staying a
+///   few images ahead of the drawing;
+/// - up to 3 threads draw and PNG-compress images in parallel as soon as
+///   their icons are in, and publish each one to `state` straight away.
+///
+/// Peak memory stays around a few images' worth (icons + pixels).
 #[allow(clippy::too_many_arguments)]
 fn render_pages(
     items: Vec<ExportItem>,
@@ -521,47 +536,118 @@ fn render_pages(
     title: &str,
     owner: &str,
     progress: &Arc<AtomicUsize>,
-    status: &Arc<Mutex<JobStatus>>,
+    state: &Arc<Mutex<JobState>>,
     cancel: &Arc<AtomicBool>,
     with_preview: bool,
-) -> Result<Vec<RenderedPage>, String> {
+) -> Result<(), String> {
     use image::ImageEncoder;
+    use std::sync::Condvar;
+    use std::time::Duration;
+
     let n = items.len();
     if n == 0 {
         return Err("Nothing to export.".into());
     }
-    let items = Arc::new(items);
-    let f = fonts();
-    let (y, mo, d, hh, mi, _) = utc_now();
-    let when = format!("{d} {} {y} · {hh:02}:{mi:02} UTC", MONTHS[(mo - 1) as usize]);
     let per = per_image.max(1);
     let pages = n.div_ceil(per);
-    let mut out = Vec::with_capacity(pages);
-    for p in 0..pages {
-        if cancel.load(Ordering::Relaxed) {
-            return Err("Cancelled".into());
+    state.lock().unwrap().pages = (0..pages).map(|_| None).collect();
+    // 3 is the sweet spot measured on a 2,359-item locker: 1 → 1.57 s, 2 → 0.83 s,
+    // 3 → 0.61 s, 4 → 0.53 s, each extra one costing ~15-25 MB while drawing.
+    let drawers = std::thread::available_parallelism().map_or(2, |c| c.get() / 2).clamp(1, 3).min(pages);
+    let lookahead = drawers + 2;
+    let (y, mo, d, hh, mi, _) = utc_now();
+    let when = format!("{d} {} {y} · {hh:02}:{mi:02} UTC", MONTHS[(mo - 1) as usize]);
+
+    let slots = Mutex::new(IconSlots {
+        icons: (0..n).map(|_| None).collect(),
+        finished: vec![false; pages],
+        floor: 0,
+    });
+    let changed = Condvar::new();
+    let next_item = AtomicUsize::new(0);
+    let next_page = AtomicUsize::new(0);
+    let error: Mutex<Option<String>> = Mutex::new(None);
+    // Waits re-check `cancel` this often.
+    let tick = Duration::from_millis(50);
+
+    std::thread::scope(|s| {
+        for _ in 0..FETCH_WORKERS.min(n) {
+            s.spawn(|| loop {
+                let i = next_item.fetch_add(1, Ordering::Relaxed);
+                if i >= n {
+                    break;
+                }
+                {
+                    let mut g = slots.lock().unwrap();
+                    while i / per >= g.floor + lookahead && !cancel.load(Ordering::Relaxed) {
+                        g = changed.wait_timeout(g, tick).unwrap().0;
+                    }
+                }
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let icon = fetch_icon(&items[i]);
+                progress.fetch_add(1, Ordering::Relaxed);
+                slots.lock().unwrap().icons[i] = Some(icon);
+                changed.notify_all();
+            });
         }
-        *status.lock().unwrap() = JobStatus::Composing { page: p + 1, pages };
-        let (a, b) = (p * per, ((p + 1) * per).min(n));
-        let icons = fetch_range(&items, a, b, progress, cancel);
-        if cancel.load(Ordering::Relaxed) {
-            return Err("Cancelled".into());
+        for _ in 0..drawers {
+            s.spawn(|| {
+                let f = fonts();
+                loop {
+                    let p = next_page.fetch_add(1, Ordering::Relaxed);
+                    if p >= pages || cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let (a, b) = (p * per, ((p + 1) * per).min(n));
+                    let icons: Vec<Option<image::RgbaImage>> = {
+                        let mut g = slots.lock().unwrap();
+                        while !g.icons[a..b].iter().all(Option::is_some) {
+                            if cancel.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            g = changed.wait_timeout(g, tick).unwrap().0;
+                        }
+                        g.icons[a..b].iter_mut().map(|s| s.take().flatten()).collect()
+                    };
+                    let img = compose_page(&items[a..b], &icons, &f, &opts, accent_rgb, title, owner, n, p + 1, pages, &when);
+                    drop(icons);
+                    let (w, h) = (img.width(), img.height());
+                    let mut png = Vec::new();
+                    let encoded = image::codecs::png::PngEncoder::new_with_quality(
+                        &mut png,
+                        image::codecs::png::CompressionType::Fast,
+                        image::codecs::png::FilterType::Adaptive,
+                    )
+                    .write_image(img.as_raw(), w, h, image::ExtendedColorType::Rgba8);
+                    if let Err(e) = encoded {
+                        *error.lock().unwrap() = Some(format!("Couldn't encode image {}: {e}", p + 1));
+                        cancel.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    let preview = with_preview.then(|| preview_image(&img));
+                    drop(img);
+                    state.lock().unwrap().pages[p] = Some(RenderedPage { png, size: [w, h], preview });
+                    let mut g = slots.lock().unwrap();
+                    g.finished[p] = true;
+                    while g.floor < pages && g.finished[g.floor] {
+                        g.floor += 1;
+                    }
+                    drop(g);
+                    changed.notify_all();
+                }
+            });
         }
-        let img = compose_page(&items[a..b], &icons, &f, &opts, accent_rgb, title, owner, n, p + 1, pages, &when);
-        drop(icons);
-        let (w, h) = (img.width(), img.height());
-        let mut png = Vec::new();
-        image::codecs::png::PngEncoder::new_with_quality(
-            &mut png,
-            image::codecs::png::CompressionType::Fast,
-            image::codecs::png::FilterType::Adaptive,
-        )
-        .write_image(img.as_raw(), w, h, image::ExtendedColorType::Rgba8)
-        .map_err(|e| format!("Couldn't encode image {}: {e}", p + 1))?;
-        let preview = with_preview.then(|| preview_image(&img));
-        out.push(RenderedPage { png, size: [w, h], preview });
+    });
+
+    if let Some(e) = error.into_inner().unwrap() {
+        return Err(e);
     }
-    Ok(out)
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Cancelled".into());
+    }
+    Ok(())
 }
 
 /// Write the given (page number, PNG data) pairs to exports/<category>-<timestamp>/.
@@ -608,16 +694,17 @@ pub fn save_icon_async(template_id: String, name: String, url: String, out: Arc<
 
 fn start_export(items: Vec<ExportItem>, params: ExportParams, accent_rgb: [u8; 3], title: String, owner: String) -> ExportJob {
     let progress = Arc::new(AtomicUsize::new(0));
-    let status = Arc::new(Mutex::new(JobStatus::Downloading));
+    let status = Arc::new(Mutex::new(JobState::default()));
     let cancel = Arc::new(AtomicBool::new(false));
     let total = items.len();
+    let pages = total.div_ceil(params.per_image.max(1)).max(1);
     let (p2, s2, c2, t2) = (progress.clone(), status.clone(), cancel.clone(), title.clone());
     std::thread::spawn(move || {
-        let res = render_pages(items, params.per_image, params.opts, accent_rgb, &t2, &owner, &p2, &s2, &c2, true);
-        *s2.lock().unwrap() = match res {
-            Ok(pages) => JobStatus::Ready(pages),
-            Err(e) => JobStatus::Failed(e),
-        };
+        if let Err(e) = render_pages(items, params.per_image, params.opts, accent_rgb, &t2, &owner, &p2, &s2, &c2, true) {
+            if !c2.load(Ordering::Relaxed) || e != "Cancelled" {
+                s2.lock().unwrap().failed = Some(e);
+            }
+        }
     });
     ExportJob {
         params,
@@ -626,8 +713,8 @@ fn start_export(items: Vec<ExportItem>, params: ExportParams, accent_rgb: [u8; 3
         total,
         status,
         title,
-        textures: Vec::new(),
-        sizes: Vec::new(),
+        textures: vec![None; pages],
+        sizes: vec![[0, 0]; pages],
         page: 0,
         prev: None,
         saved: None,
@@ -696,12 +783,14 @@ pub fn cli_export(args: &[String]) -> Option<i32> {
     };
     let accent_rgb = Settings::load().accent;
     let progress = Arc::new(AtomicUsize::new(0));
-    let status = Arc::new(Mutex::new(JobStatus::Downloading));
+    let status = Arc::new(Mutex::new(JobState::default()));
     let cancel = Arc::new(AtomicBool::new(false));
     let res = render_pages(items, per, opts, accent_rgb, &title, &l.display_name, &progress, &status, &cancel, false)
-        .and_then(|pages| {
-            let all: Vec<(usize, &[u8])> = pages.iter().enumerate().map(|(i, p)| (i + 1, p.png.as_slice())).collect();
-            save_pages(&all, pages.len(), &title)
+        .and_then(|()| {
+            let st = status.lock().unwrap();
+            let all: Vec<(usize, &[u8])> =
+                st.pages.iter().flatten().enumerate().map(|(i, p)| (i + 1, p.png.as_slice())).collect();
+            save_pages(&all, st.pages.len(), &title)
         });
     match res {
         Ok((dir, n)) => {
@@ -833,16 +922,25 @@ impl ExportUi {
         if stale && !list.is_empty() {
             let since = *self.pending.get_or_insert(now);
             if self.job.is_none() || now - since > 0.35 {
+                // Keep what's on screen to show (dimmed) until each image is redrawn:
+                // the old job's images, gaps filled from the one before it.
                 let prev = self.job.take().and_then(|old| {
                     old.cancel.store(true, Ordering::Relaxed);
-                    if old.textures.is_empty() {
-                        old.prev
-                    } else {
-                        Some((old.textures, old.sizes, old.page))
+                    let (mut tex, mut sizes, page) = (old.textures, old.sizes, old.page);
+                    if let Some((ptex, psizes, _)) = old.prev {
+                        for (i, (t, s)) in ptex.into_iter().zip(psizes).enumerate() {
+                            if i < tex.len() && tex[i].is_none() {
+                                (tex[i], sizes[i]) = (t, s);
+                            }
+                        }
                     }
+                    tex.iter().any(Option::is_some).then_some((tex, sizes, page))
                 });
                 let items = export_items(l, list, s.export_by_rarity);
                 let mut job = start_export(items, params, s.accent, title.clone(), l.display_name.clone());
+                if let Some(p) = &prev {
+                    job.page = p.2.min(job.textures.len() - 1);
+                }
                 job.prev = prev;
                 self.job = Some(job);
                 self.pending = None;
@@ -853,31 +951,22 @@ impl ExportUi {
             self.pending = None;
         }
 
-        // Turn finished pages into textures (once per render).
+        // Turn each finished image into a texture as soon as it's ready.
         if let Some(job) = self.job.as_mut() {
             let status = job.status.clone();
-            let mut guard = status.lock().unwrap();
-            match &mut *guard {
-                JobStatus::Ready(pages) => {
-                    if job.textures.is_empty() {
-                        job.sizes = pages.iter().map(|p| p.size).collect();
-                        job.textures = pages
-                            .iter_mut()
-                            .enumerate()
-                            .map(|(i, p)| {
-                                ctx.load_texture(
-                                    format!("export-page-{i}"),
-                                    p.preview.take().unwrap_or_default(),
-                                    egui::TextureOptions::LINEAR,
-                                )
-                            })
-                            .collect();
-                        let keep = job.prev.as_ref().map_or(0, |p| p.2);
-                        job.page = keep.min(job.textures.len().saturating_sub(1));
-                        job.prev = None;
+            let mut st = status.lock().unwrap();
+            for (i, page) in st.pages.iter_mut().enumerate() {
+                if let (Some(page), Some(None)) = (page, job.textures.get(i)) {
+                    if let Some(img) = page.preview.take() {
+                        job.textures[i] = Some(ctx.load_texture(format!("export-page-{i}"), img, egui::TextureOptions::LINEAR));
+                        job.sizes[i] = page.size;
                     }
                 }
-                _ => ctx.request_repaint(),
+            }
+            if st.complete() {
+                job.prev = None;
+            } else if st.failed.is_none() {
+                ctx.request_repaint();
             }
         }
 
@@ -1106,9 +1195,10 @@ impl ExportUi {
         let Some(job) = self.job.as_mut() else { return };
         let status = job.status.clone();
         let guard = status.lock().unwrap();
-        let ready = matches!(&*guard, JobStatus::Ready(_));
+        let ready = guard.complete();
         let n = job.textures.len().max(1);
         let page = job.page;
+        let page_ready = guard.pages.get(page).is_some_and(Option::is_some);
         let mut save_all = false;
         let mut save_current = false;
         ui.allocate_ui_with_layout(vec2(w, 42.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -1120,7 +1210,7 @@ impl ExportUi {
                 .enabled(ready)
                 .show(ui)
                 .clicked();
-            let more = Btn::icon(I_CHEVRON_DOWN).size(vec2(42.0, 42.0)).enabled(ready).show(ui);
+            let more = Btn::icon(I_CHEVRON_DOWN).size(vec2(42.0, 42.0)).show(ui);
             let id = ui.make_persistent_id("save_more");
             if more.clicked() {
                 ui.memory_mut(|m| m.toggle_popup(id));
@@ -1133,7 +1223,8 @@ impl ExportUi {
                 egui::PopupCloseBehavior::CloseOnClick,
                 |ui| {
                     ui.set_min_width(200.0);
-                    if ui.button(format!("{I_IMAGE}  Save current image ({})", page + 1)).clicked() {
+                    let current = egui::Button::new(format!("{I_IMAGE}  Save current image ({})", page + 1));
+                    if ui.add_enabled(page_ready, current).clicked() {
                         save_current = true;
                     }
                     if ui.button(format!("{I_FOLDER}  Open exports folder")).clicked() {
@@ -1144,15 +1235,13 @@ impl ExportUi {
                 },
             );
         });
-        if save_all || save_current {
-            if let JobStatus::Ready(pages) = &*guard {
-                let pick: Vec<(usize, &[u8])> = if save_current {
-                    vec![(page + 1, pages[page].png.as_slice())]
-                } else {
-                    pages.iter().enumerate().map(|(i, p)| (i + 1, p.png.as_slice())).collect()
-                };
-                job.saved = Some(save_pages(&pick, pages.len(), &job.title));
-            }
+        let pages = &guard.pages;
+        if save_current && page_ready {
+            let pick = vec![(page + 1, pages[page].as_ref().map_or(&[][..], |p| p.png.as_slice()))];
+            job.saved = Some(save_pages(&pick, pages.len(), &job.title));
+        } else if save_all && ready {
+            let pick: Vec<(usize, &[u8])> = pages.iter().flatten().enumerate().map(|(i, p)| (i + 1, p.png.as_slice())).collect();
+            job.saved = Some(save_pages(&pick, pages.len(), &job.title));
         }
     }
 
@@ -1164,166 +1253,161 @@ impl ExportUi {
             center_text(ui.painter(), area.center(), "Nothing to export with these filters.", regular(14.0), TEXT3);
             return;
         };
-        let status = job.status.clone();
-        let guard = status.lock().unwrap();
-        let busy = !matches!(&*guard, JobStatus::Ready(_));
-        let progress = match &*guard {
-            JobStatus::Downloading => {
-                let done = job.progress.load(Ordering::Relaxed);
-                Some((done as f32 / job.total.max(1) as f32, format!("Getting icons {done} of {}", job.total)))
-            }
-            JobStatus::Composing { page, pages } => Some((
-                job.progress.load(Ordering::Relaxed) as f32 / job.total.max(1) as f32,
-                format!("Drawing image {page} of {pages}"),
-            )),
-            JobStatus::Failed(e) => {
-                center_text(
-                    ui.painter(),
-                    area.center(),
-                    &format!("Couldn't build the images: {e}"),
-                    regular(14.0),
-                    Color32::from_rgb(240, 110, 110),
-                );
-                return;
-            }
-            JobStatus::Ready(_) => None,
+        let (failed, done, complete) = {
+            let st = job.status.lock().unwrap();
+            (st.failed.clone(), st.done(), st.complete())
         };
-        drop(guard);
-        if busy {
-            ui.ctx().request_repaint();
-        }
-        let (textures, sizes) = if !job.textures.is_empty() {
-            (job.textures.clone(), job.sizes.clone())
-        } else if let Some((t, s, _)) = &job.prev {
-            (t.clone(), s.clone())
-        } else {
-            (Vec::new(), Vec::new())
-        };
-        if textures.is_empty() {
-            if let Some((frac, text)) = &progress {
-                let bar = Rect::from_center_size(area.center(), vec2(360.0, 6.0));
-                let p = ui.painter();
-                p.rect_filled(bar, Rounding::same(3.0), LAYER2);
-                p.rect_filled(
-                    Rect::from_min_size(bar.min, vec2(bar.width() * frac.clamp(0.02, 1.0), 6.0)),
-                    Rounding::same(3.0),
-                    accent(),
-                );
-                center_text(p, bar.center() - vec2(0.0, 22.0), text, regular(14.0), TEXT);
-                center_text(p, bar.center() + vec2(0.0, 24.0), "Icons are cached, so the next preview is faster.", regular(12.5), TEXT3);
-            }
+        if let Some(e) = failed {
+            center_text(ui.painter(), area.center(), &format!("Couldn't build the images: {e}"), regular(14.0), DANGER_TEXT);
             return;
         }
-
-        let n = textures.len();
-        let mut page = job.page.min(n - 1);
-        #[derive(Clone, Copy)]
-        enum ZoomReq {
-            In,
-            Out,
-            Fit,
-            Actual,
+        let n = job.textures.len().max(1);
+        let fetched = job.progress.load(Ordering::Relaxed).min(job.total);
+        let progress = (!complete).then(|| {
+            let frac = 0.85 * fetched as f32 / job.total.max(1) as f32 + 0.15 * done as f32 / n as f32;
+            let text = if fetched < job.total {
+                format!("Getting icons {} of {}", thousands(fetched), thousands(job.total))
+            } else if n > 1 {
+                format!("Drawing images · {done} of {n} ready")
+            } else {
+                "Drawing the image".to_string()
+            };
+            (frac, text)
+        });
+        if !complete {
+            ui.ctx().request_repaint();
         }
-        let mut zoom_req: Option<ZoomReq> = None;
+        // What to show for each image: this render's, else the previous
+        // render's (dimmed) until it's redrawn, else nothing yet.
+        let shown: Vec<Option<(egui::TextureHandle, [u32; 2], bool)>> = (0..n)
+            .map(|i| {
+                if let Some(t) = job.textures.get(i).cloned().flatten() {
+                    return Some((t, job.sizes[i], false));
+                }
+                let (pt, ps, _) = job.prev.as_ref()?;
+                Some((pt.get(i).cloned().flatten()?, *ps.get(i)?, true))
+            })
+            .collect();
 
-        // --- the image
+        let mut page = job.page.min(n - 1);
         let thumbs_h = if n > 1 { 92.0 } else { 0.0 };
         let view = Rect::from_min_max(area.min + vec2(24.0, 60.0), area.max - vec2(24.0, 20.0 + thumbs_h));
-        let resp = ui.interact(view, egui::Id::new("export_preview"), Sense::click_and_drag());
-        let tex = &textures[page];
-        let real_w = sizes[page.min(sizes.len() - 1)][0] as f32;
-        let tsize = tex.size_vec2();
-        let fit = (view.width() / tsize.x).min(view.height() / tsize.y).min(1.0);
-        let actual = (real_w / (tsize.x * fit)).max(1.0);
-        let max_zoom = (actual * 4.0).max(8.0);
-        let (mut zoom, mut pan) = (job.zoom.clamp(1.0, max_zoom), job.pan);
 
-        // --- toolbar (drawn first so its clicks are handled this frame)
-        let tb = Rect::from_min_max(pos2(area.right() - 330.0, area.top() + 14.0), pos2(area.right() - 14.0, area.top() + 46.0));
-        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(tb).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            if Btn::icon(I_ZOOM_IN).size(vec2(32.0, 32.0)).show(ui).on_hover_text("Zoom in").clicked() {
-                zoom_req = Some(ZoomReq::In);
-            }
-            Btn::new(None, Some(&format!("{:.0}%", job.zoom_pct))).size(vec2(58.0, 32.0)).font(regular(12.5)).show(ui);
-            if Btn::icon(I_ZOOM_OUT).size(vec2(32.0, 32.0)).show(ui).on_hover_text("Zoom out").clicked() {
-                zoom_req = Some(ZoomReq::Out);
-            }
-            if Btn::new(None, Some("1:1")).size(vec2(42.0, 32.0)).font(regular(12.5)).show(ui).on_hover_text("Actual size").clicked() {
-                zoom_req = Some(ZoomReq::Actual);
-            }
-            if Btn::text(I_FIT, "Fit").height(32.0).font(regular(12.5)).show(ui).on_hover_text("Fit (double-click the image)").clicked() {
-                zoom_req = Some(ZoomReq::Fit);
-            }
-        });
-        // status (top-left)
-        let [w, h] = sizes[page.min(sizes.len() - 1)];
-        let mut info = format!("Image {} of {n}  ·  {w} × {h} px", page + 1);
-        if let Some((_, t)) = &progress {
-            info = format!("{t}…");
-        }
+        // Status line (top-left).
+        let info = match (&progress, &shown[page]) {
+            (Some((_, t)), _) => format!("{t}…"),
+            (None, Some((_, [w, h], _))) => format!("Image {} of {n}  ·  {w} × {h} px", page + 1),
+            (None, None) => String::new(),
+        };
         ui.painter().text(area.left_top() + vec2(24.0, 30.0), egui::Align2::LEFT_CENTER, info, regular(13.0), TEXT2);
 
-        let zoom_about = |zoom: &mut f32, pan: &mut Vec2, new_zoom: f32, anchor: egui::Pos2| {
-            let rel = anchor - (view.center() + *pan);
-            *pan = (anchor - rel * (new_zoom / *zoom)) - view.center();
-            *zoom = new_zoom;
-        };
-        let target = match zoom_req {
-            Some(ZoomReq::In) => Some((zoom * 1.25).min(max_zoom)),
-            Some(ZoomReq::Out) => Some((zoom / 1.25).max(1.0)),
-            Some(ZoomReq::Actual) => Some(actual.min(max_zoom)),
-            Some(ZoomReq::Fit) => {
-                (zoom, pan) = (1.0, Vec2::ZERO);
-                None
-            }
-            None => None,
-        };
-        if let Some(t) = target {
-            zoom_about(&mut zoom, &mut pan, t, view.center());
-        }
-        if resp.hovered() {
-            let (scroll, pinch, pointer) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta(), i.pointer.hover_pos()));
-            let factor = pinch * (scroll * 0.0018).exp();
-            if (factor - 1.0).abs() > 1e-4 {
-                if let Some(p) = pointer {
-                    let nz = (zoom * factor).clamp(1.0, max_zoom);
-                    zoom_about(&mut zoom, &mut pan, nz, p);
+        match shown[page].clone() {
+            None => {
+                // This image isn't drawn yet: progress in its place.
+                let (frac, text) = progress.clone().unwrap_or((1.0, String::new()));
+                let bar = Rect::from_center_size(view.center(), vec2(360.0, 6.0));
+                let p = ui.painter();
+                p.rect_filled(bar, Rounding::same(3.0), LAYER2);
+                p.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * frac.clamp(0.02, 1.0), 6.0)), Rounding::same(3.0), accent());
+                center_text(p, bar.center() - vec2(0.0, 22.0), &text, regular(14.0), TEXT);
+                if fetched < job.total {
+                    center_text(p, bar.center() + vec2(0.0, 24.0), "Icons are cached, so the next preview is faster.", regular(12.5), TEXT3);
                 }
             }
-        }
-        if resp.dragged() {
-            pan += resp.drag_delta();
-        }
-        if resp.double_clicked() {
-            (zoom, pan) = (1.0, Vec2::ZERO);
-        }
-        let disp = tsize * fit * zoom;
-        let max_pan = ((disp - view.size()) * 0.5).max(Vec2::ZERO);
-        pan = pan.clamp(-max_pan, max_pan);
-        if zoom > 1.001 {
-            ui.ctx().set_cursor_icon(if resp.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
-        }
-        let img_rect = Rect::from_center_size(view.center() + pan, disp);
-        let painter = ui.painter_at(view.expand(16.0));
-        if zoom <= 1.001 {
-            painter.rect_filled(
-                img_rect.translate(vec2(0.0, 10.0)).expand(6.0),
-                Rounding::same(10.0),
-                Color32::from_black_alpha(90),
-            );
-        }
-        painter.image(
-            tex.id(),
-            img_rect,
-            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-            if busy { Color32::from_gray(110) } else { Color32::WHITE },
-        );
-        job.zoom = zoom;
-        job.pan = pan;
-        job.zoom_pct = disp.x / real_w.max(1.0) * 100.0;
+            Some((tex, [real_w, _], stale)) => {
+                let real_w = real_w as f32;
+                #[derive(Clone, Copy)]
+                enum ZoomReq {
+                    In,
+                    Out,
+                    Fit,
+                    Actual,
+                }
+                let mut zoom_req: Option<ZoomReq> = None;
+                let resp = ui.interact(view, egui::Id::new("export_preview"), Sense::click_and_drag());
+                let tsize = tex.size_vec2();
+                let fit = (view.width() / tsize.x).min(view.height() / tsize.y).min(1.0);
+                let actual = (real_w / (tsize.x * fit)).max(1.0);
+                let max_zoom = (actual * 4.0).max(8.0);
+                let (mut zoom, mut pan) = (job.zoom.clamp(1.0, max_zoom), job.pan);
 
-        // --- page thumbnails
+                // Toolbar (drawn first so its clicks are handled this frame).
+                let tb = Rect::from_min_max(pos2(area.right() - 330.0, area.top() + 14.0), pos2(area.right() - 14.0, area.top() + 46.0));
+                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(tb).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if Btn::icon(I_ZOOM_IN).size(vec2(32.0, 32.0)).show(ui).on_hover_text("Zoom in").clicked() {
+                        zoom_req = Some(ZoomReq::In);
+                    }
+                    Btn::new(None, Some(&format!("{:.0}%", job.zoom_pct))).size(vec2(58.0, 32.0)).font(regular(12.5)).show(ui);
+                    if Btn::icon(I_ZOOM_OUT).size(vec2(32.0, 32.0)).show(ui).on_hover_text("Zoom out").clicked() {
+                        zoom_req = Some(ZoomReq::Out);
+                    }
+                    if Btn::new(None, Some("1:1")).size(vec2(42.0, 32.0)).font(regular(12.5)).show(ui).on_hover_text("Actual size").clicked() {
+                        zoom_req = Some(ZoomReq::Actual);
+                    }
+                    if Btn::text(I_FIT, "Fit").height(32.0).font(regular(12.5)).show(ui).on_hover_text("Fit (double-click the image)").clicked() {
+                        zoom_req = Some(ZoomReq::Fit);
+                    }
+                });
+
+                let zoom_about = |zoom: &mut f32, pan: &mut Vec2, new_zoom: f32, anchor: egui::Pos2| {
+                    let rel = anchor - (view.center() + *pan);
+                    *pan = (anchor - rel * (new_zoom / *zoom)) - view.center();
+                    *zoom = new_zoom;
+                };
+                let target = match zoom_req {
+                    Some(ZoomReq::In) => Some((zoom * 1.25).min(max_zoom)),
+                    Some(ZoomReq::Out) => Some((zoom / 1.25).max(1.0)),
+                    Some(ZoomReq::Actual) => Some(actual.min(max_zoom)),
+                    Some(ZoomReq::Fit) => {
+                        (zoom, pan) = (1.0, Vec2::ZERO);
+                        None
+                    }
+                    None => None,
+                };
+                if let Some(t) = target {
+                    zoom_about(&mut zoom, &mut pan, t, view.center());
+                }
+                if resp.hovered() {
+                    let (scroll, pinch, pointer) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta(), i.pointer.hover_pos()));
+                    let factor = pinch * (scroll * 0.0018).exp();
+                    if (factor - 1.0).abs() > 1e-4 {
+                        if let Some(p) = pointer {
+                            let nz = (zoom * factor).clamp(1.0, max_zoom);
+                            zoom_about(&mut zoom, &mut pan, nz, p);
+                        }
+                    }
+                }
+                if resp.dragged() {
+                    pan += resp.drag_delta();
+                }
+                if resp.double_clicked() {
+                    (zoom, pan) = (1.0, Vec2::ZERO);
+                }
+                let disp = tsize * fit * zoom;
+                let max_pan = ((disp - view.size()) * 0.5).max(Vec2::ZERO);
+                pan = pan.clamp(-max_pan, max_pan);
+                if zoom > 1.001 {
+                    ui.ctx().set_cursor_icon(if resp.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
+                }
+                let img_rect = Rect::from_center_size(view.center() + pan, disp);
+                let painter = ui.painter_at(view.expand(16.0));
+                if zoom <= 1.001 {
+                    painter.rect_filled(img_rect.translate(vec2(0.0, 10.0)).expand(6.0), Rounding::same(10.0), Color32::from_black_alpha(90));
+                }
+                painter.image(
+                    tex.id(),
+                    img_rect,
+                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                    if stale { Color32::from_gray(110) } else { Color32::WHITE },
+                );
+                job.zoom = zoom;
+                job.pan = pan;
+                job.zoom_pct = disp.x / real_w.max(1.0) * 100.0;
+            }
+        }
+
+        // Image thumbnails (a placeholder for those not drawn yet).
         if n > 1 {
             let tw = 64.0;
             let strip_w = n.min(12) as f32 * (tw + 8.0) + 4.0;
@@ -1331,18 +1415,24 @@ impl ExportUi {
             let p = ui.painter();
             p.rect_filled(strip, Rounding::same(12.0), Color32::from_rgba_unmultiplied(21, 22, 24, 240));
             p.rect_stroke(strip, Rounding::same(12.0), Stroke::new(1.0_f32, white_a(12)));
-            for (i, t) in textures.iter().enumerate().take(12) {
+            for (i, item) in shown.iter().enumerate().take(12) {
                 let r = Rect::from_min_size(strip.min + vec2(6.0 + i as f32 * (tw + 8.0), 6.0), vec2(tw, tw));
                 let id = egui::Id::new(("export_thumb", i));
                 let tr = ui.interact(r, id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
                 let sel = i == page;
-                let a = if sel { 255 } else if tr.hovered() { 210 } else { 130 };
-                let ts = t.size_vec2();
-                // Top part of the page, cropped to a square.
-                let uv_h = (ts.x / ts.y).min(1.0);
-                ui.painter().add(
-                    textured_rect(r, Rounding::same(8.0), white_a(a), t.id(), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, uv_h))),
-                );
+                match item {
+                    Some((t, _, stale)) => {
+                        let a = if sel { 255 } else if tr.hovered() { 210 } else { 130 };
+                        let a = if *stale { a / 2 } else { a };
+                        let ts = t.size_vec2();
+                        // Top part of the image, cropped to a square.
+                        let uv_h = (ts.x / ts.y).min(1.0);
+                        ui.painter().add(textured_rect(r, Rounding::same(8.0), white_a(a), t.id(), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, uv_h))));
+                    }
+                    None => {
+                        ui.painter().rect_filled(r, Rounding::same(8.0), if tr.hovered() { BTN_HOVER } else { BTN });
+                    }
+                }
                 if sel {
                     ui.painter().rect_stroke(r.expand(1.0), Rounding::same(9.0), Stroke::new(2.0_f32, accent()));
                 }
