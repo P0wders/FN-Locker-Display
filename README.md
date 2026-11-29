@@ -12,6 +12,21 @@ The project has two parts:
 | **`fetch_locker.py`** | Logs you in to Epic, reads your locker, writes `cosmetics.json`. Standard-library Python, no installs. |
 | **Rust app** (`src/`) | A native [egui](https://github.com/emilk/egui) app that reads `cosmetics.json`: browse, filter and search your locker, and export it as images. |
 
+## Screenshots
+
+![Home: banner, stats, recently added and categories](docs/screenshots/home.png)
+
+| | |
+|---|---|
+| ![Locker grid with the details panel](docs/screenshots/locker.png) | ![Filters menu with fortnite.gg-style rarity buttons](docs/screenshots/filters.png) |
+| **Locker**: rarity tiles and the details panel | **Filters**: rarities, series and brands, season, favorites |
+| ![List view](docs/screenshots/list.png) | ![Seasons view](docs/screenshots/seasons.png) |
+| **List**: sortable table | **Seasons**: your locker by chapter and season |
+
+![Export window: options and live preview of the locker images](docs/screenshots/export.png)
+
+**Locker images**: pick a category and options, preview every image, save them as PNG.
+
 ---
 
 ## 1. Export your locker → `cosmetics.json`
