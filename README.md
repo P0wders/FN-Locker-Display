@@ -47,6 +47,9 @@ Each item looks like:
 cargo run --release
 ```
 
+The built program is `target/release/FNLockerDisplay.exe` (on Windows). You can copy it
+next to your `cosmetics.json` and run it from there.
+
 By default it reads `cosmetics.json` from the folder it runs in. To use a file
 somewhere else, go to **Settings › Locker file**, choose **Custom file** and
 **Browse…** to it (the choice is remembered), or pass a path on the command line:
@@ -125,8 +128,8 @@ full-size icon to `exports/icons/`.
 **From the command line**, without opening the app:
 
 ```bash
-fn_locker_display --export <type|all> [--per N] [--json path/to/cosmetics.json]
-                  [--style default|flat|cataba|none] [--no-names] [--no-footer] [--transparent]
+FNLockerDisplay --export <type|all> [--per N] [--json path/to/cosmetics.json]
+                [--style default|flat|cataba|none] [--no-names] [--no-footer] [--transparent]
 ```
 
 `<type>` is a key such as `outfit`, `backpack`, `pickaxe`, `glider`, `emote`,

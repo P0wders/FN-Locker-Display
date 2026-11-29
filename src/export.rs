@@ -745,7 +745,7 @@ fn preview_image(img: &image::RgbaImage) -> egui::ColorImage {
 }
 
 /// Headless export:
-/// `fn_locker_display --export <type|all> [--per N] [--json path] [--style default|flat|cataba|none]
+/// `FNLockerDisplay --export <type|all> [--per N] [--json path] [--style default|flat|cataba|none]
 ///  [--no-names] [--no-footer] [--transparent]`.
 pub fn cli_export(args: &[String]) -> Option<i32> {
     let pos = args.iter().position(|a| a == "--export")?;

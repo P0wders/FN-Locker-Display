@@ -3,6 +3,8 @@
 // Only on-screen tiles request their images, so 2000+ items stay smooth.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// The binary is named FNLockerDisplay (see Cargo.toml), not snake_case.
+#![allow(non_snake_case)]
 
 mod async_image;
 mod data;
