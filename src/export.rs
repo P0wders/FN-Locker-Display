@@ -999,6 +999,9 @@ impl ExportUi {
             .with_min_inner_size([860.0, 560.0])
             .with_decorations(false)
             .with_resizable(true)
+            .with_icon(std::sync::Arc::new(
+                eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).unwrap_or_default(),
+            ))
             .with_active(true);
 
         let mut close = false;

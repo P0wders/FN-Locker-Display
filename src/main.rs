@@ -231,7 +231,10 @@ fn main() -> eframe::Result<()> {
             .with_min_inner_size([1100.0, 640.0])
             .with_decorations(false)
             .with_resizable(true)
-            .with_title("FN Locker Display"),
+            .with_title("FN Locker Display")
+            .with_icon(std::sync::Arc::new(
+                eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).unwrap_or_default(),
+            )),
         ..Default::default()
     };
     eframe::run_native("FN Locker Display", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))

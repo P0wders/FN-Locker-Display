@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/icon.png" width="96" alt="FN Locker Display logo"></p>
+
 # FN Locker Display
 
 Export your own Fortnite locker to JSON, browse it in a fast native desktop app, and

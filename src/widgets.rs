@@ -599,21 +599,13 @@ pub fn title_bar(ctx: &egui::Context, id: &str, left: impl FnOnce(&mut Ui)) -> b
     close
 }
 
-/// The small rounded-square app logo in the accent colour.
+/// The app logo for the title bar (assets/icon-small.svg, the bolder
+/// small-size version, rendered to a 64 px PNG).
 pub fn logo(ui: &mut Ui, size: f32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-    let mut m = egui::Mesh::default();
-    let (a, b) = (accent_light(), shade(accent(), 0.62));
-    m.colored_vertex(rect.left_top(), a);
-    m.colored_vertex(rect.right_top(), lerp_c(a, b, 0.5));
-    m.colored_vertex(rect.right_bottom(), b);
-    m.colored_vertex(rect.left_bottom(), lerp_c(a, b, 0.5));
-    m.add_triangle(0, 1, 2);
-    m.add_triangle(0, 2, 3);
-    // Clip the square's corners by drawing it, then rounding with a stroke of
-    // the background colour.
-    ui.painter().add(egui::Shape::mesh(m));
-    ui.painter().rect_stroke(rect.expand(1.0), Rounding::same(6.0), Stroke::new(2.5_f32, WIN));
+    ui.add(
+        egui::Image::from_bytes("bytes://fnld-logo-64.png", include_bytes!("../assets/icon-64.png"))
+            .fit_to_exact_size(Vec2::splat(size)),
+    );
 }
 
 pub fn resize_grip(ctx: &egui::Context, salt: &str) {
