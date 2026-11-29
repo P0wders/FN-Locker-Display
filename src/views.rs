@@ -583,38 +583,52 @@ impl State {
     }
 
     fn filter_menu(&mut self, ui: &mut Ui, ix: &Index) {
-        ui.set_min_width(250.0);
-        ui.spacing_mut().item_spacing.y = 4.0;
-        let mut group = "";
+        // Rarities as fortnite.gg shows them: a 3-column grid of slanted
+        // image buttons, series · rarities · brands split by a thin line.
+        ui.set_min_width(352.0);
+        let w = ui.available_width().max(352.0);
+        let gap = 10.0;
+        let cw = ((w - 2.0 * gap) / 3.0).floor();
+        ui.spacing_mut().item_spacing = vec2(gap, 9.0);
+        let mut groups: Vec<(&str, Vec<&String>)> = Vec::new();
         for r in &ix.rarities {
             let g = rarity_group(r);
-            if g != group {
-                group = g;
-                ui.add_space(4.0);
-                label(ui, g, regular(12.5), TEXT3);
+            match groups.last_mut() {
+                Some((last, v)) if *last == g => v.push(r),
+                _ => groups.push((g, vec![r])),
             }
-            let mut on = self.f.rarities.contains(r);
-            ui.horizontal(|ui| {
-                if ui.checkbox(&mut on, "").changed() {
-                    if on {
-                        self.f.rarities.insert(r.clone());
-                    } else {
-                        self.f.rarities.remove(r);
-                    }
-                }
-                let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
-                ui.painter().rect_filled(dot, Rounding::same(3.0), rarity_color(r));
-                label(ui, rarity_label(r), regular(13.5), TEXT);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    label(ui, thousands(ix.rarity_counts.get(r).copied().unwrap_or(0)), regular(12.0), TEXT3);
-                });
-            });
         }
+        ui.add_space(4.0);
+        for (gi, (_, rs)) in groups.iter().enumerate() {
+            if gi > 0 {
+                let (line, _) = ui.allocate_exact_size(vec2(w, 1.0), Sense::hover());
+                ui.painter().hline(line.x_range(), line.center().y, Stroke::new(1.0_f32, white_a(22)));
+            }
+            for row in rs.chunks(3) {
+                ui.horizontal(|ui| {
+                    ui.add_space(4.0);
+                    for &r in row {
+                        let mut on = self.f.rarities.contains(r);
+                        let n = ix.rarity_counts.get(r).copied().unwrap_or(0);
+                        let resp = rarity_chip(ui, &mut on, r, &rarity_label(r), vec2(cw - 4.0, 33.0))
+                            .on_hover_text(format!("{} in your locker", thousands(n)));
+                        if resp.changed() {
+                            if on {
+                                self.f.rarities.insert(r.clone());
+                            } else {
+                                self.f.rarities.remove(r);
+                            }
+                        }
+                    }
+                });
+            }
+        }
+        ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
         ui.add_space(6.0);
         label(ui, "Season", regular(12.5), TEXT3);
         egui::ComboBox::from_id_salt("season_filter")
             .selected_text(self.f.season.as_deref().unwrap_or("All seasons"))
-            .width(236.0)
+            .width(w - 4.0)
             .show_ui(ui, |ui| {
                 if ui.selectable_label(self.f.season.is_none(), "All seasons").clicked() {
                     self.f.season = None;
@@ -628,7 +642,8 @@ impl State {
             });
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.checkbox(&mut self.f.favorites_only, "Favorites only");
+            ui.spacing_mut().item_spacing.x = 6.0;
+            check_row(ui, &mut self.f.favorites_only, "Favorites only", None, w - 66.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if Btn::new(None, Some("Clear")).height(28.0).enabled(self.f.menu_count() > 0).show(ui).clicked() {
                     self.f.rarities.clear();

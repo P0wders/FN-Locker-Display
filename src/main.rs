@@ -9,6 +9,7 @@
 mod async_image;
 mod data;
 mod export;
+mod rarity_art;
 mod theme;
 mod views;
 mod widgets;

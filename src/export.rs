@@ -346,14 +346,22 @@ fn draw_tile_px(
     let c = rarity_color(&it.rarity);
     let tf = t as f32;
     match opts.style {
-        IconStyle::Default => {
-            for yy in 0..t {
-                for xx in 0..t {
-                    let px = rarity_gradient_px(c, (xx as f32 + 0.5) / tf, (yy as f32 + 0.5) / tf);
+        IconStyle::Default => match crate::rarity_art::card(&it.rarity, t, t) {
+            // fortnite.gg-style card: the rarity image with their vignette.
+            Some(bg) => {
+                for (xx, yy, px) in bg.enumerate_pixels() {
                     img.put_pixel(x + xx, y + yy, image::Rgba([px[0], px[1], px[2], 255]));
                 }
             }
-        }
+            None => {
+                for yy in 0..t {
+                    for xx in 0..t {
+                        let px = rarity_gradient_px(c, (xx as f32 + 0.5) / tf, (yy as f32 + 0.5) / tf);
+                        img.put_pixel(x + xx, y + yy, image::Rgba([px[0], px[1], px[2], 255]));
+                    }
+                }
+            }
+        },
         IconStyle::Flat => {
             let light = lerp_c(c, Color32::WHITE, 0.28);
             for yy in 0..t {
@@ -741,7 +749,7 @@ fn preview_image(img: &image::RgbaImage) -> egui::ColorImage {
     } else {
         img
     };
-    egui::ColorImage::from_rgba_unmultiplied([src.width() as usize, src.height() as usize], src.as_raw())
+    color_image([src.width() as usize, src.height() as usize], src.as_raw())
 }
 
 /// Headless export:
@@ -838,7 +846,7 @@ impl StylePreviews {
                         let mut img = image::RgbaImage::from_pixel(TILE, TILE, image::Rgba([0, 0, 0, 0]));
                         let opts = RenderOpts { style, names, footer: false, transparent: true };
                         draw_tile_px(&mut img, 0, 0, &sample, icon.as_ref(), &opts, &f);
-                        egui::ColorImage::from_rgba_unmultiplied([TILE as usize, TILE as usize], img.as_raw())
+                        color_image([TILE as usize, TILE as usize], img.as_raw())
                     })
                     .collect();
                 *out.lock().unwrap() = Some(imgs);

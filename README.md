@@ -165,6 +165,9 @@ cargo run --release -- --export pickaxe --per 50 --style flat
 
 - Cosmetic names, rarities, images and release dates come from
   [fortnite-api.com](https://fortnite-api.com), an unofficial community API.
+- Rarity background images (`assets/rarity/`) are from [fortnite.gg](https://fortnite.gg),
+  used in the Filters menu and behind each cosmetic. They belong to fortnite.gg and are not
+  covered by this project's MIT license.
 - Icons are from [Lucide](https://lucide.dev) (ISC license, see
   [assets/LUCIDE-LICENSE.txt](assets/LUCIDE-LICENSE.txt)).
 - Fonts: [Inter](https://github.com/rsms/inter) and [Anton](https://github.com/googlefonts/AntonFont),

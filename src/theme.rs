@@ -70,6 +70,26 @@ pub fn white_a(alpha: u8) -> Color32 {
     Color32::from_rgba_premultiplied(alpha, alpha, alpha, alpha)
 }
 
+/// An egui image from straight (unpremultiplied) RGBA bytes, premultiplied
+/// in gamma space, which is how egui blends.
+///
+/// Use this, not `ColorImage::from_rgba_unmultiplied`: in egui 0.29 that
+/// premultiplies in linear light and stores the result gamma-encoded, so
+/// every semi-transparent pixel draws far too bright (50 % white over black
+/// shows as 188 instead of 128). Icons with soft shading or glow, emotes
+/// especially, then look blown out and over-saturated.
+pub fn color_image(size: [usize; 2], rgba: &[u8]) -> egui::ColorImage {
+    let pixels = rgba
+        .chunks_exact(4)
+        .map(|p| {
+            let a = p[3] as u32;
+            let m = |c: u8| ((c as u32 * a + 127) / 255) as u8;
+            Color32::from_rgba_premultiplied(m(p[0]), m(p[1]), m(p[2]), p[3])
+        })
+        .collect();
+    egui::ColorImage { size, pixels }
+}
+
 pub fn tint(c: Color32, alpha: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), alpha)
 }
@@ -249,5 +269,17 @@ pub fn type_icon(key: &str) -> &'static str {
         "toy" => "\u{e347}",           // toy-brick
         "petcarrier" | "pet" => "\u{e4f5}", // paw-print
         _ => "\u{e061}",               // box
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn color_image_premultiplies_in_gamma_space() {
+        // 50 % white must add ~128 over black (egui 0.29's own conversion gives 188).
+        let img = super::color_image([3, 1], &[255, 255, 255, 128, 200, 100, 50, 255, 9, 9, 9, 0]);
+        assert_eq!(img.pixels[0].to_array(), [128, 128, 128, 128]);
+        assert_eq!(img.pixels[1].to_array(), [200, 100, 50, 255]);
+        assert_eq!(img.pixels[2].to_array(), [0, 0, 0, 0]);
     }
 }

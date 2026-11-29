@@ -21,7 +21,8 @@ const ICON_SWEEP_SECS: f64 = 5.0;
 
 thread_local! {
     static ICON_SEEN: std::cell::RefCell<HashMap<String, f64>> = std::cell::RefCell::default();
-    static RARITY_TEX: std::cell::RefCell<HashMap<String, egui::TextureHandle>> =
+    /// Rarity background texture and its width/height ratio.
+    static RARITY_TEX: std::cell::RefCell<HashMap<String, (egui::TextureHandle, f32)>> =
         std::cell::RefCell::default();
 }
 
@@ -94,11 +95,23 @@ pub fn rarity_gradient_px(c: Color32, x: f32, y: f32) -> [u8; 3] {
     [col.r(), col.g(), col.b()]
 }
 
-fn rarity_texture(ctx: &egui::Context, rarity: &str) -> egui::TextureHandle {
+/// The rarity's background: fortnite.gg's image when there is one
+/// (`rarity_art`), else the drawn radial gradient. Returns the texture and
+/// its aspect ratio.
+pub fn rarity_texture(ctx: &egui::Context, rarity: &str) -> (egui::TextureHandle, f32) {
     RARITY_TEX.with(|m| {
         m.borrow_mut()
             .entry(rarity.to_string())
             .or_insert_with(|| {
+                if let Some(img) = crate::rarity_art::decoded(rarity) {
+                    let size = [img.width() as usize, img.height() as usize];
+                    let tex = ctx.load_texture(
+                        format!("rarity-art-{rarity}"),
+                        color_image(size, img.as_raw()),
+                        egui::TextureOptions::LINEAR,
+                    );
+                    return (tex, size[0] as f32 / size[1] as f32);
+                }
                 const N: usize = 96;
                 let c = rarity_color(rarity);
                 let mut px = Vec::with_capacity(N * N);
@@ -108,14 +121,27 @@ fn rarity_texture(ctx: &egui::Context, rarity: &str) -> egui::TextureHandle {
                         px.push(Color32::from_rgb(r, g, b));
                     }
                 }
-                ctx.load_texture(
+                let tex = ctx.load_texture(
                     format!("rarity-{rarity}"),
                     egui::ColorImage { size: [N, N], pixels: px },
                     egui::TextureOptions::LINEAR,
-                )
+                );
+                (tex, 1.0)
             })
             .clone()
     })
+}
+
+/// UV rect that crops an image with aspect ratio `src` to cover `size`.
+pub fn cover_uv_of(size: Vec2, src: f32) -> Rect {
+    let dst = size.x / size.y.max(1.0);
+    if src > dst {
+        let w = dst / src;
+        Rect::from_min_max(pos2((1.0 - w) / 2.0, 0.0), pos2((1.0 + w) / 2.0, 1.0))
+    } else {
+        let h = src / dst;
+        Rect::from_min_max(pos2(0.0, (1.0 - h) / 2.0), pos2(1.0, (1.0 + h) / 2.0))
+    }
 }
 
 /// UV rect that crops a square image to cover `size` (like CSS object-fit: cover).
@@ -130,10 +156,40 @@ pub fn cover_uv(size: Vec2) -> Rect {
     }
 }
 
+/// A cosmetic's background the way fortnite.gg's cards look: the rarity
+/// image filling the box with a radial vignette (dark edges and corners).
+/// Built once per rarity and box shape (aspect rounded to 1/8), so the
+/// vignette always fits the box. Rarities without an image keep the
+/// drawn gradient.
+fn rarity_card_texture(ctx: &egui::Context, rarity: &str, aspect: f32) -> (egui::TextureHandle, f32) {
+    if !crate::rarity_art::has(rarity) {
+        return rarity_texture(ctx, rarity);
+    }
+    let bucket = ((aspect.clamp(0.25, 4.0) * 8.0).round() / 8.0).max(0.25);
+    let key = format!("{rarity}@card{bucket}");
+    RARITY_TEX.with(|m| {
+        m.borrow_mut()
+            .entry(key.clone())
+            .or_insert_with(|| {
+                let h = 240u32;
+                let w = ((h as f32 * bucket).round() as u32).max(1);
+                let img = crate::rarity_art::card(rarity, w, h).expect("has art");
+                let tex = ctx.load_texture(
+                    format!("rarity-{key}"),
+                    color_image([w as usize, h as usize], img.as_raw()),
+                    egui::TextureOptions::LINEAR,
+                );
+                (tex, bucket)
+            })
+            .clone()
+    })
+}
+
 pub fn paint_rarity(ui: &Ui, rect: Rect, rarity: &str, rounding: Rounding) {
-    let tex = rarity_texture(ui.ctx(), rarity);
+    let want = rect.width() / rect.height().max(1.0);
+    let (tex, aspect) = rarity_card_texture(ui.ctx(), rarity, want);
     ui.painter().add(
-        textured_rect(rect, rounding, Color32::WHITE, tex.id(), cover_uv(rect.size())),
+        textured_rect(rect, rounding, Color32::WHITE, tex.id(), cover_uv_of(rect.size(), aspect)),
     );
 }
 
@@ -148,15 +204,39 @@ pub fn paint_icon(ui: &mut Ui, rect: Rect, url: &str, rounding: Rounding, tint: 
         .paint_at(ui, rect);
 }
 
+/// Size of fortnite-api's `smallicon.png`. Shown larger than this (plus a
+/// little slack), it would be upscaled and blurry.
+const SMALL_ICON_PX: f32 = 136.0;
+
 /// Rarity background + icon, the building block of every item picture.
 pub fn item_picture(ui: &mut Ui, rect: Rect, it: &Item, big: bool, rounding: Rounding) {
     if !ui.is_rect_visible(rect) {
         return;
     }
     paint_rarity(ui, rect, &it.rarity, rounding);
-    let url = if big { it.big_url() } else { it.small_url() };
+    // The icon is square: fit it to the box's width (or height), anchored to
+    // the bottom like a figure standing in the card. Never stretch the small
+    // 128 px icon: past that size use the full-size one, so the soft edges of
+    // white silhouettes (emotes) don't blur into a glow.
+    let side = rect.width().min(rect.height());
+    let icon = Rect::from_min_size(pos2(rect.center().x - side / 2.0, rect.bottom() - side), Vec2::splat(side));
+    let px = side * ui.ctx().pixels_per_point();
+    let url = if big || px > SMALL_ICON_PX {
+        it.big_url().or(it.small_url())
+    } else {
+        it.small_url().or(it.big_url())
+    };
     if let Some(u) = url {
-        paint_icon(ui, rect, u, rounding, Color32::WHITE);
+        // Round only the corners the icon shares with the box.
+        let full_w = icon.width() >= rect.width() - 0.5;
+        let full_h = icon.height() >= rect.height() - 0.5;
+        let r = Rounding {
+            nw: if full_w && full_h { rounding.nw } else { 0.0 },
+            ne: if full_w && full_h { rounding.ne } else { 0.0 },
+            sw: if full_w { rounding.sw } else { 0.0 },
+            se: if full_w { rounding.se } else { 0.0 },
+        };
+        paint_icon(ui, icon, u, r, Color32::WHITE);
     }
 }
 
@@ -417,6 +497,133 @@ pub fn switch_row(ui: &mut Ui, text: &str, on: &mut bool) -> bool {
         });
     });
     changed
+}
+
+/// A checkbox row: box, text, optional count on the right. The whole row is
+/// one target, so clicking the text (or anywhere in the highlighted box
+/// around it) toggles it, not just the little box.
+pub fn check_row(ui: &mut Ui, on: &mut bool, text: &str, count: Option<&str>, width: f32) -> Response {
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(width, 30.0), Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if !ui.is_rect_visible(rect) {
+        return resp;
+    }
+    let ctx = ui.ctx();
+    let hov = ctx.animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.08);
+    let t = ctx.animate_bool_with_time(resp.id.with("on"), *on, 0.1);
+    let p = ui.painter();
+    // The box around the whole row: shows on hover, faint while checked.
+    let bg = (hov * 14.0).max(t * 6.0);
+    if bg > 0.5 {
+        p.rect_filled(rect, Rounding::same(6.0), white_a(bg as u8));
+    }
+    // The checkbox.
+    let b = Rect::from_center_size(pos2(rect.left() + 17.0, rect.center().y), Vec2::splat(16.0));
+    let off_stroke = lerp_c(Color32::from_rgb(70, 72, 76), Color32::from_rgb(98, 100, 106), hov);
+    p.rect(b, Rounding::same(4.0), lerp_c(BTN, accent(), t), Stroke::new(1.0_f32, lerp_c(off_stroke, accent_light(), t)));
+    if t > 0.01 {
+        p.text(b.center(), egui::Align2::CENTER_CENTER, I_CHECK, regular(12.0), lerp_c(accent(), Color32::WHITE, t));
+    }
+    let x = rect.left() + 34.0;
+    let count_w = count.map_or(0.0, |c| text_width(ui, c, regular(12.0)) + 10.0);
+    let g = galley_trunc(ui, text, regular(13.5), TEXT, rect.right() - 8.0 - count_w - x);
+    ui.painter().galley(pos2(x, rect.center().y - g.size().y / 2.0), g, TEXT);
+    if let Some(c) = count {
+        ui.painter().text(pos2(rect.right() - 8.0, rect.center().y), egui::Align2::RIGHT_CENTER, c, regular(12.0), TEXT3);
+    }
+    resp
+}
+
+/// Outline of a rounded rectangle (clockwise, `seg` points per corner).
+fn rounded_outline(r: Rect, rad: f32, seg: usize) -> Vec<Pos2> {
+    let rad = rad.min(r.width() / 2.0).min(r.height() / 2.0);
+    let corners = [
+        (pos2(r.right() - rad, r.top() + rad), -90.0_f32),
+        (pos2(r.right() - rad, r.bottom() - rad), 0.0),
+        (pos2(r.left() + rad, r.bottom() - rad), 90.0),
+        (pos2(r.left() + rad, r.top() + rad), 180.0),
+    ];
+    let mut pts = Vec::with_capacity(4 * (seg + 1));
+    for (c, a0) in corners {
+        for i in 0..=seg {
+            let a = (a0 + 90.0 * i as f32 / seg as f32).to_radians();
+            pts.push(pos2(c.x + rad * a.cos(), c.y + rad * a.sin()));
+        }
+    }
+    pts
+}
+
+/// A rarity filter button drawn the way fortnite.gg does it: the rarity
+/// image at full brightness (`background-size: cover`) on a rounded box
+/// slanted with `skewX(-14deg)`, the name in bold uppercase with a soft
+/// shadow, brighter on hover and outlined (2 px, 2 px away) when selected.
+/// The whole button toggles `on`.
+pub fn rarity_chip(ui: &mut Ui, on: &mut bool, rarity: &str, text: &str, size: Vec2) -> Response {
+    let (rect, mut resp) = ui.allocate_exact_size(size, Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if !ui.is_rect_visible(rect) {
+        return resp;
+    }
+    let ctx = ui.ctx();
+    let hov = ctx.animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.08);
+    let t = ctx.animate_bool_with_time(resp.id.with("on"), *on, 0.1);
+    let c = rect.center();
+    // skewX(-14°): the top leans right, the bottom left.
+    let skew = |p: Pos2| pos2(p.x - (p.y - c.y) * 0.249, p.y);
+    let outline = rounded_outline(rect, 7.0, 6);
+    let skewed: Vec<Pos2> = outline.iter().map(|&p| skew(p)).collect();
+
+    // Image, as a fan of triangles from the centre; UVs from the unslanted shape.
+    let (tex, aspect) = rarity_texture(ctx, rarity);
+    let mut uv = cover_uv_of(rect.size(), aspect);
+    if matches!(crate::data::rarity_key(rarity).as_str(), "marvel" | "frozen") {
+        // fortnite.gg anchors these two to the top (background-position-y: top).
+        uv = uv.translate(vec2(0.0, -uv.min.y));
+    }
+    let to_uv = |p: Pos2| {
+        let f = (p - rect.min) / rect.size();
+        pos2(uv.min.x + f.x * uv.width(), uv.min.y + f.y * uv.height())
+    };
+    let mut mesh = egui::Mesh::with_texture(tex.id());
+    mesh.vertices.push(egui::epaint::Vertex { pos: c, uv: to_uv(c), color: Color32::WHITE });
+    for (i, &p) in outline.iter().enumerate() {
+        mesh.vertices.push(egui::epaint::Vertex { pos: skewed[i], uv: to_uv(p), color: Color32::WHITE });
+    }
+    let n = outline.len() as u32;
+    for i in 0..n {
+        mesh.add_triangle(0, 1 + i, 1 + (i + 1) % n);
+    }
+    let p = ui.painter();
+    p.add(egui::Shape::mesh(mesh));
+    if hov > 0.01 {
+        // brightness(1.2) on hover.
+        p.add(egui::Shape::convex_polygon(skewed.clone(), white_a((34.0 * hov) as u8), Stroke::NONE));
+    }
+    // Anti-aliased edge in the popup's colour (the textured mesh has none).
+    p.add(egui::Shape::closed_line(skewed.clone(), Stroke::new(1.2_f32, ui.visuals().window_fill)));
+    if t > 0.01 {
+        let ring: Vec<Pos2> = rounded_outline(rect.expand(3.0), 10.0, 6).into_iter().map(skew).collect();
+        p.add(egui::Shape::closed_line(ring, Stroke::new(2.0_f32, accent_light().gamma_multiply(t))));
+    }
+    // Name: bold uppercase, centred, shrunk to fit.
+    let label = text.to_uppercase();
+    let mut px = 15.0;
+    let font = |px: f32| egui::FontId::new(px, egui::FontFamily::Name("display".into()));
+    while px > 10.0 && text_width(ui, &label, font(px)) > rect.width() - 16.0 {
+        px -= 0.5;
+    }
+    let at = c + vec2(0.0, 0.5);
+    p.text(at + vec2(0.0, 2.0), egui::Align2::CENTER_CENTER, &label, font(px), Color32::from_black_alpha(110));
+    p.text(at, egui::Align2::CENTER_CENTER, &label, font(px), Color32::WHITE);
+    resp
 }
 
 /// Small grey section caption ("General", "Library", …).

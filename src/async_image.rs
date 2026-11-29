@@ -68,7 +68,7 @@ impl AsyncImageLoader {
 fn decode(bytes: &[u8]) -> Result<Arc<ColorImage>, String> {
     let img = image::load_from_memory(bytes).map_err(|e| e.to_string())?.to_rgba8();
     let size = [img.width() as usize, img.height() as usize];
-    Ok(Arc::new(ColorImage::from_rgba_unmultiplied(size, img.as_raw())))
+    Ok(Arc::new(crate::theme::color_image(size, img.as_raw())))
 }
 
 impl ImageLoader for AsyncImageLoader {
